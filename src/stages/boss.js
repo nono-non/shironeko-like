@@ -30,5 +30,5 @@ export const bossStage = {
   start: { col: 9, row: 18 },
 
   // 出てくる敵（今は1体）
-  enemies: [{ col: 10, row: 6 }],
+  enemies: [{ col: 10, row: 6, hp: 300 }],
 };

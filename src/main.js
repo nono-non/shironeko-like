@@ -13,15 +13,29 @@ const PLAYER_RADIUS = 0.4;  // プレイヤーの体の太さ
 const ENEMY_SPEED = 3;      // 敵の歩く速さ
 const ENEMY_RADIUS = 0.6;   // 敵の体の太さ
 const ENEMY_STOP_DIST = 1.6; // 敵がプレイヤーにこれ以上近づかない距離
-const CAM_HEIGHT = 18;  // 14 → 18（高さを上げる）
-const CAM_BACK = 7;     // 10 → 7（手前に引く距離を減らす）
-const CAM_SHIFT_X = 0;   // 見る中心を右へずらす量（マイナスで左）
-const CAM_SHIFT_Z = -1;  // 見る中心を奥（画面の上）へずらす量（プラスで手前）
+
+// カメラの設定をここにまとめる
+// offset: キャラからカメラまでの位置 / lookAtOffset: キャラからどこを見るか
+// fov: 画角（小さいほど望遠） / followSpeed: キャラへの追従の速さ
+const CAMERA_PRESET = {
+  offset: { x: 0, y: 9.5, z: 9.5 },
+  lookAtOffset: { x: 0, y: 1.0, z: -2.5 },
+  fov: 40,
+  followSpeed: 8,
+};
+
 const STICK_MAX = 60;  // 丸い枠の半径（px）。つまみが動ける範囲
 const STICK_DEAD = 8;  // これ以下の引っ張りは無視する（誤作動防止）
 const ROT_DIR = 1;  // 回る向きが逆に感じたら -1 にする
-const ZOOM_MIN = 0.6;  // いちばん近づいた時の倍率（小さいほど拡大）
-const ZOOM_MAX = 3.0;  // いちばん引いた時の倍率（大きいほど広く見える）
+const ZOOM_MIN = 2.0;  // いちばん近づいた時の倍率（小さいほど拡大）
+const ZOOM_MAX = 4.0;  // いちばん引いた時の倍率（大きいほど広く見える）
+
+const ATTACK_RANGE = 3;      // 剣が届く距離
+const ATTACK_ANGLE = 120;    // 攻撃範囲の角度（キャラの正面を中心に、度）
+const TAP_MAX_TIME = 250;    // この時間（ミリ秒）以内に離したらタップ
+const TAP_MAX_MOVE = 12;     // これ以上指が動いたらタップではなく移動（px）
+const ATTACK_COOLDOWN = 0.4;  // 次に攻撃できるまでの秒数
+const ATTACK_DAMAGE = 25;     // 基本ダメージ（実際は +0〜9 のばらつきが付く）
 
 const mapH = MAP.length;
 const mapW = MAP[0].length;
@@ -140,17 +154,14 @@ scene.add(player);
 // ===== 敵（仮の赤い箱）=====
 const enemies = [];
 
-function createEnemy(col, row) {
+function createEnemy(col, row, maxHp) {
   const enemy = new THREE.Group();
 
-  const enemyBody = new THREE.Mesh(
-    new THREE.BoxGeometry(1.2, 1.6, 1.2),
-    new THREE.MeshLambertMaterial({ color: 0xcc3344 })
-  );
+  const bodyMat = new THREE.MeshLambertMaterial({ color: 0xcc3344 });
+  const enemyBody = new THREE.Mesh(new THREE.BoxGeometry(1.2, 1.6, 1.2), bodyMat);
   enemyBody.position.y = 0.8;
   enemy.add(enemyBody);
 
-  // 向いている方向が分かるように、前に黄色い目印を付ける
   const mark = new THREE.Mesh(
     new THREE.BoxGeometry(0.5, 0.3, 0.2),
     new THREE.MeshLambertMaterial({ color: 0xffee66 })
@@ -158,15 +169,38 @@ function createEnemy(col, row) {
   mark.position.set(0, 1.2, 0.65);
   enemy.add(mark);
 
+  // HPバー（敵が回転しても傾かないよう、敵の子ではなく別に置く）
+  const bar = new THREE.Group();
+  const backGeo = new THREE.PlaneGeometry(1.6, 0.2);
+  const fillGeo = new THREE.PlaneGeometry(1.6, 0.2);
+  fillGeo.translate(0.8, 0, 0); // 左端を基準に縮むようにする
+  const barBack = new THREE.Mesh(
+    backGeo,
+    new THREE.MeshBasicMaterial({ color: 0x220000, depthTest: false })
+  );
+  const barFill = new THREE.Mesh(
+    fillGeo,
+    new THREE.MeshBasicMaterial({ color: 0x44ff55, depthTest: false })
+  );
+  barFill.position.x = -0.8;
+  barBack.renderOrder = 10; // 他の物より手前に描く
+  barFill.renderOrder = 11;
+  bar.add(barBack);
+  bar.add(barFill);
+  scene.add(bar);
+
+  enemy.userData = { hp: maxHp, maxHp, bodyMat, bar, barFill, flash: 0 };
+
   enemy.position.set(col * TILE, FLOOR_TOP, row * TILE);
   scene.add(enemy);
   enemies.push(enemy);
 }
 
-stage.enemies.forEach((e) => createEnemy(e.col, e.row));
+stage.enemies.forEach((e) => createEnemy(e.col, e.row, e.hp));
 
 // ===== カメラ =====
-const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 200);
+// fov（画角）を CAMERA_PRESET から読む
+const camera = new THREE.PerspectiveCamera(CAMERA_PRESET.fov, 1, 0.1, 200);
 const camTarget = player.position.clone();
 
 function resize() {
@@ -187,7 +221,8 @@ let rotating = false;       // 2本指で回転中か
 let needRelease = false;    // 回転後、残った指は一度離すまで無視する
 let lastAngle = 0;
 let camYaw = 0;             // カメラの回転角（ラジアン）
-let camZoom = 1;   // 今のズーム倍率
+let tapStart = null; // タップ判定用（触り始めの記録）
+let camZoom = 3;   // 今のズーム倍率
 let lastDist = 0;  // 前回の2本指の間隔
 
 
@@ -243,6 +278,7 @@ canvas.addEventListener('pointerdown', (event) => {
   if (pointers.size === 2) {
     // 2本目の指が触れたら、歩く操作をやめて回転モードにする
     stopStick();
+    tapStart = null;
     rotating = true;
     lastAngle = twoPointerAngle();
     lastDist = twoPointerDist();
@@ -252,6 +288,7 @@ canvas.addEventListener('pointerdown', (event) => {
 
   // 1本指: ぷにコン開始
   activePointer = event.pointerId;
+  tapStart = { id: event.pointerId, time: performance.now(), moved: false };
   originX = event.clientX;
   originY = event.clientY;
   moveElement(ring, originX, originY);
@@ -287,6 +324,7 @@ canvas.addEventListener('pointermove', (event) => {
   const dx = event.clientX - originX;
   const dy = event.clientY - originY;
   const len = Math.hypot(dx, dy);
+  if (tapStart && len > TAP_MAX_MOVE) tapStart.moved = true;
 
   const shown = Math.min(len, STICK_MAX);
   const kx = len > 0 ? originX + (dx / len) * shown : originX;
@@ -303,6 +341,12 @@ canvas.addEventListener('pointermove', (event) => {
 });
 
 function onPointerEnd(event) {
+  // 短く、動かさずに離したらタップ = 攻撃
+if (tapStart && tapStart.id === event.pointerId) {
+  const quick = performance.now() - tapStart.time <= TAP_MAX_TIME;
+  if (quick && !tapStart.moved && !rotating && event.type === 'pointerup') attack();
+  tapStart = null;
+}
   pointers.delete(event.pointerId);
   if (rotating && pointers.size < 2) {
     rotating = false;
@@ -325,6 +369,115 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'q') camYaw -= 0.15;
   if (e.key === 'e') camYaw += 0.15;
 });
+
+// ===== 剣（振り下ろす時だけ見える）=====
+const SWING_TIME = 0.22; // 振り下ろしにかかる秒数
+const swordPivot = new THREE.Group(); // 剣の付け根（ここを回す）
+swordPivot.position.set(0.5, 1.2, 0.2); // キャラの右手あたり
+const swordGeo = new THREE.BoxGeometry(0.12, 0.12, 1.8);
+swordGeo.translate(0, 0, 1.0); // 付け根から前へ伸びるようにずらす
+swordPivot.add(new THREE.Mesh(swordGeo, new THREE.MeshLambertMaterial({ color: 0xe8e8ff })));
+swordPivot.visible = false;
+player.add(swordPivot); // キャラの子にして、向きに合わせて動かす
+
+let attackTimer = 0; // 0 になるまで次の攻撃はできない
+let swingTimer = 0;
+
+// ===== ダメージ数字 =====
+const floatingTexts = [];
+const tmpV = new THREE.Vector3();
+
+function showDamage(worldPos, amount) {
+  const el = document.createElement('div');
+  el.textContent = amount;
+  Object.assign(el.style, {
+    position: 'fixed',
+    color: '#fff',
+    fontSize: '28px',
+    fontWeight: 'bold',
+    fontFamily: 'sans-serif',
+    textShadow: '0 0 4px #000, 0 0 4px #000, 0 0 4px #000',
+    transform: 'translate(-50%, -50%)',
+    pointerEvents: 'none',
+  });
+  document.body.appendChild(el);
+  floatingTexts.push({ el, pos: worldPos.clone(), age: 0 });
+}
+
+// 3D上の位置を画面上の位置に直して、上へ浮かせながら消す
+function updateFloatingTexts(dt) {
+  camera.updateMatrixWorld();
+  for (let i = floatingTexts.length - 1; i >= 0; i--) {
+    const t = floatingTexts[i];
+    t.age += dt;
+    if (t.age > 0.8) {
+      t.el.remove();
+      floatingTexts.splice(i, 1);
+      continue;
+    }
+    tmpV.copy(t.pos);
+    tmpV.y += t.age * 2;
+    tmpV.project(camera);
+    t.el.style.left = ((tmpV.x + 1) / 2) * window.innerWidth + 'px';
+    t.el.style.top = ((1 - tmpV.y) / 2) * window.innerHeight + 'px';
+    t.el.style.opacity = Math.min(1, (0.8 - t.age) / 0.4);
+  }
+}
+
+// ===== ダメージ処理 =====
+function removeEnemy(enemy) {
+  scene.remove(enemy);
+  scene.remove(enemy.userData.bar);
+  const i = enemies.indexOf(enemy);
+  if (i >= 0) enemies.splice(i, 1);
+}
+
+function damageEnemy(enemy, amount) {
+  const d = enemy.userData;
+  d.hp = Math.max(0, d.hp - amount);
+  d.flash = 0.1; // 少しの間、白く光らせる
+  d.barFill.scale.x = d.hp / d.maxHp;
+  showDamage(tmpV.set(enemy.position.x, 2.2, enemy.position.z), amount);
+  if (d.hp <= 0) removeEnemy(enemy);
+}
+
+// ===== 攻撃（正面 ATTACK_ANGLE 度の扇形）=====
+function attack() {
+  if (attackTimer > 0) return;
+  attackTimer = ATTACK_COOLDOWN;
+  swingTimer = SWING_TIME;
+
+  // キャラの向いている方向（長さ1）
+  const fx = Math.sin(player.rotation.y);
+  const fz = Math.cos(player.rotation.y);
+  const minCos = Math.cos(((ATTACK_ANGLE / 2) * Math.PI) / 180);
+
+  for (const e of [...enemies]) {
+    const dx = e.position.x - player.position.x;
+    const dz = e.position.z - player.position.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist > ATTACK_RANGE) continue; // 遠すぎる
+
+    // 正面との角度が範囲内か（cos が大きいほど正面に近い）
+    const cos = dist > 0 ? (dx * fx + dz * fz) / dist : 1;
+    if (cos >= minCos) {
+      damageEnemy(e, ATTACK_DAMAGE + Math.floor(Math.random() * 10));
+    }
+  }
+}
+
+function updateCombat(dt) {
+  if (attackTimer > 0) attackTimer -= dt;
+  if (swingTimer > 0) swingTimer -= dt;
+
+  // 振っている間だけ剣を出し、上から前へ振り下ろす（だんだん速くなる）
+  const swinging = swingTimer > 0;
+  swordPivot.visible = swinging;
+  if (swinging) {
+    const t = 1 - swingTimer / SWING_TIME; // 0 → 1
+    swordPivot.rotation.x = -2.2 + 2.6 * t * t;
+  }
+}
 
 // ===== メインループ =====
 const clock = new THREE.Clock();
@@ -349,34 +502,47 @@ function updateEnemies(dt) {
     const dz = player.position.z - enemy.position.z;
     const dist = Math.hypot(dx, dz);
 
-    enemy.rotation.y = Math.atan2(dx, dz); // いつもプレイヤーの方を向く
+    enemy.rotation.y = Math.atan2(dx, dz);
 
     if (dist > ENEMY_STOP_DIST) {
       const step = ENEMY_SPEED * dt;
       tryMove(enemy, (dx / dist) * step, (dz / dist) * step, ENEMY_RADIUS);
     }
+
+    // 攻撃を受けた直後は白く光らせる
+    const d = enemy.userData;
+    if (d.flash > 0) d.flash -= dt;
+    d.bodyMat.emissive.setHex(d.flash > 0 ? 0x888888 : 0x000000);
+
+    // HPバーを敵の頭上に置いて、いつも画面の正面に向ける
+    d.bar.position.set(enemy.position.x, 2.4, enemy.position.z);
+    d.bar.quaternion.copy(camera.quaternion);
   }
 }
 
 function updateCamera(dt) {
-  camTarget.lerp(player.position, 1 - Math.exp(-5 * dt));
+  // followSpeed が大きいほど、キャラに早く追いつく
+  camTarget.lerp(player.position, 1 - Math.exp(-CAMERA_PRESET.followSpeed * dt));
 
+  // camYaw だけ回した向きを作る（回転しても構図が崩れない）
   const s = Math.sin(camYaw);
   const c = Math.cos(camYaw);
+  const o = CAMERA_PRESET.offset;
+  const l = CAMERA_PRESET.lookAtOffset;
 
-  // 見る中心のずらし（右上）も、回転に合わせて回す
-  const shiftRight = CAM_SHIFT_X;
-  const shiftUp = -CAM_SHIFT_Z;
-  const lx = camTarget.x + c * shiftRight - s * shiftUp;
-  const lz = camTarget.z - s * shiftRight - c * shiftUp;
-
-  // カメラは見る点の周りを回る
-    camera.position.set(
-    lx + s * CAM_BACK * camZoom,
-    CAM_HEIGHT * camZoom,
-    lz + c * CAM_BACK * camZoom
+  // カメラ位置 = 追従点 + offset（回転と camZoom を反映）
+  camera.position.set(
+    camTarget.x + (c * o.x + s * o.z) * camZoom,
+    camTarget.y + o.y * camZoom,
+    camTarget.z + (-s * o.x + c * o.z) * camZoom
   );
-  camera.lookAt(lx, camTarget.y, lz);
+
+  // 見る点 = 追従点 + lookAtOffset（回転だけ反映。ズームでは動かさない）
+  camera.lookAt(
+    camTarget.x + c * l.x + s * l.z,
+    camTarget.y + l.y,
+    camTarget.z - s * l.x + c * l.z
+  );
 }
 
 function animate() {
@@ -384,7 +550,9 @@ function animate() {
   const dt = Math.min(clock.getDelta(), 0.05);
   updatePlayer(dt);
   updateEnemies(dt);
+  updateCombat(dt);
   updateCamera(dt);
+  updateFloatingTexts(dt); // カメラが動いた後に画面位置を計算する
   renderer.render(scene, camera);
 }
 animate();
