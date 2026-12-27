@@ -32,6 +32,10 @@ const ZOOM_MAX = 4.0;  // いちばん引いた時の倍率（大きいほど広
 
 const ATTACK_RANGE = 3;      // 剣が届く距離
 const ATTACK_ANGLE = 120;    // 攻撃範囲の角度（キャラの正面を中心に、度）
+const LUNGE_MAX = 0.25;     // 踏み込む最大距離
+const LUNGE_MIN_GAP = 1.2;  // 敵との距離がこれ以下なら踏み込まない（近すぎる時）
+const LUNGE_TURN_LIMIT = 70; // 向きの差がこの角度（度）以内になってから踏み込む
+const LUNGE_TIME = 0.1;     // 踏み込みにかける秒数
 const ASSIST_RANGE = 10;        // 自動補正で敵を探す距離（全方向360°）
 const ASSIST_TURN_PENALTY = 2; // 向きのずれによる「遠く扱い」の最大量（大きいほど正面を優先）
 const ATTACK_TURN_SPEED = 400; // 攻撃中の旋回速度（度/秒）。大きいほど素早く振り向く
@@ -389,6 +393,7 @@ let attackTimer = 0; // 0 になるまで次の攻撃はできない
 let swingTimer = 0;
 let attackTarget = null; // 今回の攻撃で狙っている敵
 let hitTimer = 0;        // 0 より大きい間は、ダメージ判定待ち
+let lungeLeft = 0; // 残りの踏み込み距離
 
 // ===== ダメージ数字 =====
 const floatingTexts = [];
@@ -485,9 +490,18 @@ function attack() {
   swingTimer = SWING_TIME;
   hitTimer = HIT_DELAY;
 
-  // 狙う敵を決める（見つからなければ null = 向きは変えない）
   attackTarget = findAssistTarget();
   if (DEBUG_TARGET && attackTarget) attackTarget.userData.flash = 0.4;
+
+  // 踏み込む距離を決める（対象が近ければ、近づきすぎない分だけ）
+  lungeLeft = 0;
+  if (attackTarget) {
+    const dist = Math.hypot(
+      attackTarget.position.x - player.position.x,
+      attackTarget.position.z - player.position.z
+    );
+    lungeLeft = Math.max(0, Math.min(LUNGE_MAX, dist - LUNGE_MIN_GAP));
+  }
 }
 
 // ===== ダメージ判定（HIT_DELAY 秒後に呼ばれる。正面 ATTACK_ANGLE 度の扇形）=====
@@ -531,6 +545,31 @@ function updateCombat(dt) {
     // 1フレームで回せる量には上限がある（これで瞬時に振り向かない）
     const maxTurn = ((ATTACK_TURN_SPEED * Math.PI) / 180) * dt;
     player.rotation.y += Math.max(-maxTurn, Math.min(maxTurn, diff));
+  }
+
+    // 踏み込み: 敵のほうをほぼ向いてから、少しずつ前へ出る
+  if (lungeLeft > 0 && isAssistTurning()) {
+    const dx = attackTarget.position.x - player.position.x;
+    const dz = attackTarget.position.z - player.position.z;
+    const dist = Math.hypot(dx, dz);
+
+    let diff = Math.atan2(dx, dz) - player.rotation.y;
+    diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+
+    if (dist > LUNGE_MIN_GAP && Math.abs(diff) <= (LUNGE_TURN_LIMIT * Math.PI) / 180) {
+      // 1秒あたりの速さ = 最大距離 / LUNGE_TIME。残りと「近づきすぎない分」を超えない
+      const step = Math.min(lungeLeft, (LUNGE_MAX / LUNGE_TIME) * dt, dist - LUNGE_MIN_GAP);
+      // 体の向き（旋回の途中なら、そのとき向いている方向）へ進む
+      const moved = tryMove(
+        player,
+        Math.sin(player.rotation.y) * step,
+        Math.cos(player.rotation.y) * step,
+        PLAYER_RADIUS
+      );
+      lungeLeft = moved ? lungeLeft - step : 0; // 壁にぶつかったら終了
+    }
+  } else if (!isAssistTurning()) {
+    lungeLeft = 0; // 敵が倒れた・攻撃が終わった
   }
 
   // 旋回しながら待って、時間が来たらダメージ判定
