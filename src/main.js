@@ -32,6 +32,9 @@ const ZOOM_MAX = 4.0;  // いちばん引いた時の倍率（大きいほど広
 
 const ATTACK_RANGE = 3;      // 剣が届く距離
 const ATTACK_ANGLE = 120;    // 攻撃範囲の角度（キャラの正面を中心に、度）
+const ASSIST_RANGE = 10;        // 自動補正で敵を探す距離（全方向360°）
+const ASSIST_TURN_PENALTY = 2; // 向きのずれによる「遠く扱い」の最大量（大きいほど正面を優先）
+const DEBUG_TARGET = true;     // true の間、選ばれた敵を黄色くする（確認用）
 const TAP_MAX_TIME = 250;    // この時間（ミリ秒）以内に離したらタップ
 const TAP_MAX_MOVE = 12;     // これ以上指が動いたらタップではなく移動（px）
 const ATTACK_COOLDOWN = 0.4;  // 次に攻撃できるまでの秒数
@@ -441,11 +444,45 @@ function damageEnemy(enemy, amount) {
   if (d.hp <= 0) removeEnemy(enemy);
 }
 
+// ===== 攻撃対象の探索 =====
+// プレイヤーの周囲 ASSIST_RANGE 以内の敵から、狙う1体を選ぶ。なければ null
+function findAssistTarget() {
+  const fx = Math.sin(player.rotation.y); // いまの向き（長さ1）
+  const fz = Math.cos(player.rotation.y);
+
+  let best = null;
+  let bestScore = Infinity;
+
+  for (const e of enemies) {
+    const dx = e.position.x - player.position.x;
+    const dz = e.position.z - player.position.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist > ASSIST_RANGE) continue; // 範囲外（全方向なので角度では除外しない）
+
+    // 向きのずれ: 正面なら 0、真後ろなら 1
+    const cos = dist > 0 ? (dx * fx + dz * fz) / dist : 1;
+    const turn = (1 - cos) / 2;
+
+    // 点数が小さいほど優先。基本は距離、向きのずれは少しだけ加点
+    const score = dist * (1 + turn * ASSIST_TURN_PENALTY);
+
+    if (score < bestScore) {
+      best = e;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
 // ===== 攻撃（正面 ATTACK_ANGLE 度の扇形）=====
 function attack() {
   if (attackTimer > 0) return;
   attackTimer = ATTACK_COOLDOWN;
   swingTimer = SWING_TIME;
+
+    // 確認用: 選ばれた敵を黄色くする（向きの補正は次のステップで追加）
+  const target = findAssistTarget();
+  if (DEBUG_TARGET && target) target.userData.flash = 0.4;
 
   // キャラの向いている方向（長さ1）
   const fx = Math.sin(player.rotation.y);
