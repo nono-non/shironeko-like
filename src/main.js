@@ -34,6 +34,8 @@ const ATTACK_RANGE = 3;      // 剣が届く距離
 const ATTACK_ANGLE = 120;    // 攻撃範囲の角度（キャラの正面を中心に、度）
 const ASSIST_RANGE = 10;        // 自動補正で敵を探す距離（全方向360°）
 const ASSIST_TURN_PENALTY = 2; // 向きのずれによる「遠く扱い」の最大量（大きいほど正面を優先）
+const ATTACK_TURN_SPEED = 400; // 攻撃中の旋回速度（度/秒）。大きいほど素早く振り向く
+const HIT_DELAY = 0.12;        // タップからダメージが入るまでの秒数（この間に旋回する）
 const DEBUG_TARGET = true;     // true の間、選ばれた敵を黄色くする（確認用）
 const TAP_MAX_TIME = 250;    // この時間（ミリ秒）以内に離したらタップ
 const TAP_MAX_MOVE = 12;     // これ以上指が動いたらタップではなく移動（px）
@@ -385,6 +387,8 @@ player.add(swordPivot); // キャラの子にして、向きに合わせて動�
 
 let attackTimer = 0; // 0 になるまで次の攻撃はできない
 let swingTimer = 0;
+let attackTarget = null; // 今回の攻撃で狙っている敵
+let hitTimer = 0;        // 0 より大きい間は、ダメージ判定待ち
 
 // ===== ダメージ数字 =====
 const floatingTexts = [];
@@ -474,17 +478,20 @@ function findAssistTarget() {
   return best;
 }
 
-// ===== 攻撃（正面 ATTACK_ANGLE 度の扇形）=====
+// ===== 攻撃の開始（ダメージはまだ入らない）=====
 function attack() {
   if (attackTimer > 0) return;
   attackTimer = ATTACK_COOLDOWN;
   swingTimer = SWING_TIME;
+  hitTimer = HIT_DELAY;
 
-    // 確認用: 選ばれた敵を黄色くする（向きの補正は次のステップで追加）
-  const target = findAssistTarget();
-  if (DEBUG_TARGET && target) target.userData.flash = 0.4;
+  // 狙う敵を決める（見つからなければ null = 向きは変えない）
+  attackTarget = findAssistTarget();
+  if (DEBUG_TARGET && attackTarget) attackTarget.userData.flash = 0.4;
+}
 
-  // キャラの向いている方向（長さ1）
+// ===== ダメージ判定（HIT_DELAY 秒後に呼ばれる。正面 ATTACK_ANGLE 度の扇形）=====
+function applyHit() {
   const fx = Math.sin(player.rotation.y);
   const fz = Math.cos(player.rotation.y);
   const minCos = Math.cos(((ATTACK_ANGLE / 2) * Math.PI) / 180);
@@ -493,9 +500,8 @@ function attack() {
     const dx = e.position.x - player.position.x;
     const dz = e.position.z - player.position.z;
     const dist = Math.hypot(dx, dz);
-    if (dist > ATTACK_RANGE) continue; // 遠すぎる
+    if (dist > ATTACK_RANGE) continue;
 
-    // 正面との角度が範囲内か（cos が大きいほど正面に近い）
     const cos = dist > 0 ? (dx * fx + dz * fz) / dist : 1;
     if (cos >= minCos) {
       damageEnemy(e, ATTACK_DAMAGE + Math.floor(Math.random() * 10));
@@ -503,15 +509,41 @@ function attack() {
   }
 }
 
+// 攻撃中で、狙っている敵がまだ生きているか
+function isAssistTurning() {
+  return swingTimer > 0 && attackTarget !== null && enemies.includes(attackTarget);
+}
+
 function updateCombat(dt) {
   if (attackTimer > 0) attackTimer -= dt;
   if (swingTimer > 0) swingTimer -= dt;
 
-  // 振っている間だけ剣を出し、上から前へ振り下ろす（だんだん速くなる）
+  // 攻撃中は、狙っている敵のほうへ少しずつ向きを回す
+  if (isAssistTurning()) {
+    const dx = attackTarget.position.x - player.position.x;
+    const dz = attackTarget.position.z - player.position.z;
+    const desired = Math.atan2(dx, dz); // 敵の方向
+
+    // 今の向きとの差を -180°〜180° にして、近いほうの回り方を選ぶ
+    let diff = desired - player.rotation.y;
+    diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+
+    // 1フレームで回せる量には上限がある（これで瞬時に振り向かない）
+    const maxTurn = ((ATTACK_TURN_SPEED * Math.PI) / 180) * dt;
+    player.rotation.y += Math.max(-maxTurn, Math.min(maxTurn, diff));
+  }
+
+  // 旋回しながら待って、時間が来たらダメージ判定
+  if (hitTimer > 0) {
+    hitTimer -= dt;
+    if (hitTimer <= 0) applyHit();
+  }
+
+  // 剣の振り下ろし（前と同じ）
   const swinging = swingTimer > 0;
   swordPivot.visible = swinging;
   if (swinging) {
-    const t = 1 - swingTimer / SWING_TIME; // 0 → 1
+    const t = 1 - swingTimer / SWING_TIME;
     swordPivot.rotation.x = -2.2 + 2.6 * t * t;
   }
 }
@@ -528,7 +560,7 @@ function updatePlayer(dt) {
   const wx = c * moveInput.x + s * moveInput.z;
   const wz = -s * moveInput.x + c * moveInput.z;
 
-  player.rotation.y = Math.atan2(wx, wz);
+    if (!isAssistTurning()) player.rotation.y = Math.atan2(wx, wz); // 攻撃中の旋回を優先
   const step = MOVE_SPEED * dt;
   tryMove(player, wx * step, wz * step, PLAYER_RADIUS);
 }

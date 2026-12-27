@@ -33,6 +33,5 @@ export const bossStage = {
   enemies: [
   { col: 10, row: 6, hp: 300 },
   { col: 7, row: 6, hp: 300 },
-  { col: 13, row: 6, hp: 300 },
 ],
 };
