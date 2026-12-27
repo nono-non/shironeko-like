@@ -32,13 +32,13 @@ const ZOOM_MAX = 4.0;  // いちばん引いた時の倍率（大きいほど広
 
 const ATTACK_RANGE = 3;      // 剣が届く距離
 const ATTACK_ANGLE = 120;    // 攻撃範囲の角度（キャラの正面を中心に、度）
-const LUNGE_MAX = 0.25;     // 踏み込む最大距離
+const LUNGE_MAX = 0.4;     // 踏み込む最大距離
 const LUNGE_MIN_GAP = 1.2;  // 敵との距離がこれ以下なら踏み込まない（近すぎる時）
 const LUNGE_TURN_LIMIT = 70; // 向きの差がこの角度（度）以内になってから踏み込む
 const LUNGE_TIME = 0.1;     // 踏み込みにかける秒数
 const ASSIST_RANGE = 10;        // 自動補正で敵を探す距離（全方向360°）
 const ASSIST_TURN_PENALTY = 2; // 向きのずれによる「遠く扱い」の最大量（大きいほど正面を優先）
-const ATTACK_TURN_SPEED = 400; // 攻撃中の旋回速度（度/秒）。大きいほど素早く振り向く
+const ATTACK_TURN_SPEED = 600; // 攻撃中の旋回速度（度/秒）。大きいほど素早く振り向く
 const HIT_DELAY = 0.12;        // タップからダメージが入るまでの秒数（この間に旋回する）
 const DEBUG_TARGET = true;     // true の間、選ばれた敵を黄色くする（確認用）
 const TAP_MAX_TIME = 250;    // この時間（ミリ秒）以内に離したらタップ
@@ -381,13 +381,20 @@ window.addEventListener('keydown', (e) => {
 
 // ===== 剣（振り下ろす時だけ見える）=====
 const SWING_TIME = 0.22; // 振り下ろしにかかる秒数
-const swordPivot = new THREE.Group(); // 剣の付け根（ここを回す）
-swordPivot.position.set(0.5, 1.2, 0.2); // キャラの右手あたり
+const SWING_TILT = 0.8; // 振る面の傾き（ラジアン）。大きいほど斜め、0で縦振り
+// ===== 剣（振り下ろす時だけ見える）=====
+// swordTilt: 振る面を斜めに傾ける入れ物 / swordPivot: その中で振り下ろす軸
+const swordTilt = new THREE.Group();
+swordTilt.position.set(-0.5, 1.2, 0.2); // キャラの右手（キャラは +z を向くので右は -x）
+swordTilt.rotation.z = SWING_TILT;      // 上が右、下が左になるよう傾ける
+player.add(swordTilt);
+
+const swordPivot = new THREE.Group();   // 剣の付け根（ここを回す）
 const swordGeo = new THREE.BoxGeometry(0.12, 0.12, 1.8);
 swordGeo.translate(0, 0, 1.0); // 付け根から前へ伸びるようにずらす
 swordPivot.add(new THREE.Mesh(swordGeo, new THREE.MeshLambertMaterial({ color: 0xe8e8ff })));
 swordPivot.visible = false;
-player.add(swordPivot); // キャラの子にして、向きに合わせて動かす
+swordTilt.add(swordPivot);
 
 let attackTimer = 0; // 0 になるまで次の攻撃はできない
 let swingTimer = 0;
@@ -493,14 +500,18 @@ function attack() {
   attackTarget = findAssistTarget();
   if (DEBUG_TARGET && attackTarget) attackTarget.userData.flash = 0.4;
 
-  // 踏み込む距離を決める（対象が近ければ、近づきすぎない分だけ）
+// 踏み込む距離を決める
   lungeLeft = 0;
   if (attackTarget) {
+    // 敵がいる: 近づきすぎない分だけ
     const dist = Math.hypot(
       attackTarget.position.x - player.position.x,
       attackTarget.position.z - player.position.z
     );
     lungeLeft = Math.max(0, Math.min(LUNGE_MAX, dist - LUNGE_MIN_GAP));
+  } else {
+    // 敵がいない: 向いている方向へ、最大まで踏み込む
+    lungeLeft = LUNGE_MAX;
   }
 }
 
@@ -528,6 +539,11 @@ function isAssistTurning() {
   return swingTimer > 0 && attackTarget !== null && enemies.includes(attackTarget);
 }
 
+// 踏み込み中か（敵を狙っていても、いなくても true）
+function isLunging() {
+  return lungeLeft > 0 && swingTimer > 0;
+}
+
 function updateCombat(dt) {
   if (attackTimer > 0) attackTimer -= dt;
   if (swingTimer > 0) swingTimer -= dt;
@@ -547,19 +563,27 @@ function updateCombat(dt) {
     player.rotation.y += Math.max(-maxTurn, Math.min(maxTurn, diff));
   }
 
-    // 踏み込み: 敵のほうをほぼ向いてから、少しずつ前へ出る
-  if (lungeLeft > 0 && isAssistTurning()) {
-    const dx = attackTarget.position.x - player.position.x;
-    const dz = attackTarget.position.z - player.position.z;
-    const dist = Math.hypot(dx, dz);
+      // 踏み込み
+  if (isLunging()) {
+    let canGo = true;
+    let maxStep = lungeLeft;
 
-    let diff = Math.atan2(dx, dz) - player.rotation.y;
-    diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+    if (isAssistTurning()) {
+      // 敵がいる: ほぼ向いてから、近づきすぎない範囲で前へ出る
+      const dx = attackTarget.position.x - player.position.x;
+      const dz = attackTarget.position.z - player.position.z;
+      const dist = Math.hypot(dx, dz);
 
-    if (dist > LUNGE_MIN_GAP && Math.abs(diff) <= (LUNGE_TURN_LIMIT * Math.PI) / 180) {
-      // 1秒あたりの速さ = 最大距離 / LUNGE_TIME。残りと「近づきすぎない分」を超えない
-      const step = Math.min(lungeLeft, (LUNGE_MAX / LUNGE_TIME) * dt, dist - LUNGE_MIN_GAP);
-      // 体の向き（旋回の途中なら、そのとき向いている方向）へ進む
+      let diff = Math.atan2(dx, dz) - player.rotation.y;
+      diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+
+      canGo = dist > LUNGE_MIN_GAP && Math.abs(diff) <= (LUNGE_TURN_LIMIT * Math.PI) / 180;
+      maxStep = Math.min(maxStep, dist - LUNGE_MIN_GAP);
+    }
+    // 敵がいない場合は、向いている方向へそのまま進む
+
+    if (canGo) {
+      const step = Math.min(maxStep, (LUNGE_MAX / LUNGE_TIME) * dt);
       const moved = tryMove(
         player,
         Math.sin(player.rotation.y) * step,
@@ -568,8 +592,8 @@ function updateCombat(dt) {
       );
       lungeLeft = moved ? lungeLeft - step : 0; // 壁にぶつかったら終了
     }
-  } else if (!isAssistTurning()) {
-    lungeLeft = 0; // 敵が倒れた・攻撃が終わった
+  } else if (swingTimer <= 0) {
+    lungeLeft = 0; // 攻撃が終わったら残りは捨てる
   }
 
   // 旋回しながら待って、時間が来たらダメージ判定
